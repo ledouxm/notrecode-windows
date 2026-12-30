@@ -1,0 +1,29 @@
+/**
+ * Where a program name resolves on Windows without a shell. `.com` and `.exe` start as they are (what libuv tries for a
+ * bare name); a `.cmd`, `.bat` or `.ps1` shim (an npm install) starts only through a shell, so it is only named for the
+ * failure. The working directory is never searched, unlike libuv's own lookup.
+ */
+const windowsCandidates = (program: string, searchPath: string): { readonly native: Array<string>; readonly shims: Array<string> } => {
+  const nativeExtensions = ['.com', '.exe']
+  const shimExtensions = ['.cmd', '.bat', '.ps1']
+  const extension = (/\.[^.\\/]+$/.exec(program)?.[0] ?? '').toLowerCase()
+  const suffixes: { readonly native: ReadonlyArray<string>; readonly shims: ReadonlyArray<string> } = nativeExtensions.includes(extension)
+    ? { native: [''], shims: [] }
+    : shimExtensions.includes(extension)
+      ? { native: [], shims: [''] }
+      : { native: nativeExtensions, shims: shimExtensions }
+  const isPath = /[\\/]/.test(program) || /^[A-Za-z]:/.test(program)
+  const directories = isPath
+    ? ['']
+    : searchPath
+        .split(';')
+        .map(entry => entry.trim().replace(/^"(.*)"$/, '$1'))
+        .filter(entry => entry.length > 0)
+  const join = (directory: string, suffix: string) =>
+    directory === '' ? `${program}${suffix}` : `${directory.replace(/[\\/]+$/, '')}\\${program}${suffix}`
+
+  return {
+    native: directories.flatMap(directory => suffixes.native.map(suffix => join(directory, suffix))),
+    shims: directories.flatMap(directory => suffixes.shims.map(suffix => join(directory, suffix))),
+  }
+}

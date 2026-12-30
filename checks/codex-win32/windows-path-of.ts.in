@@ -1,0 +1,14 @@
+/**
+ * The PATH of an environment as a Windows child gets it: names match in any case, and Node keeps the first defined one
+ * in sorted order (`PATH` before `Path`).
+ */
+const windowsPathOf = (env: Readonly<Record<string, unknown>> | undefined): string | undefined => {
+  if (env === undefined) return undefined
+  const name = Object.keys(env)
+    .sort()
+    .find(key => key.toUpperCase() === 'PATH' && env[key] !== undefined)
+  const value = name === undefined ? undefined : env[name]
+  if (typeof value === 'string') return value
+
+  return Redacted.isRedacted(value) ? String(Redacted.value(value)) : undefined
+}

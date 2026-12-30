@@ -1,0 +1,18 @@
+// Windows has no execute bit, keeps PATH under any case (`Path` mostly) and resolves a bare name by extension: only a
+// .com or .exe counts, what a spawn without a shell can start.
+if (deps.path.sep === '\\') {
+  const read = (name: string) => Effect.orElseSucceed(Config.option(Config.String(name)), () => Option.none<string>())
+  const upper = yield* read('PATH')
+  const windowsPath = Option.isSome(upper) ? upper.value : Option.getOrElse(yield* read('Path'), () => '')
+  const isFile = (candidate: string) =>
+    deps.fs.stat(candidate).pipe(
+      Effect.map(metadata => metadata.type === 'File'),
+      Effect.orElseSucceed(() => false),
+    )
+  const native = windowsCandidates(command, windowsPath).native.slice(0, 512)
+
+  return yield* Effect.findFirst(
+    native.map(candidate => deps.path.resolve(candidate)),
+    isFile,
+  )
+}

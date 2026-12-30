@@ -1,0 +1,35 @@
+NOTREcode Windows x64 | Version pilote win01 | 6b8d1fc6
+
+1. Extraire toute l'archive dans un dossier personnel accessible en écriture,
+   par exemple Documents\Notrecode. Ne pas lancer depuis le zip.
+2. Ouvrir Start.cmd. Garder la fenêtre ouverte. L'interface s'ouvre dans
+   le navigateur par défaut. Si nécessaire, utiliser le lien à usage unique
+   affiché dans cette fenêtre. Ne le communiquer à personne.
+3. Chaque personne utilise son propre compte. Pour Codex, lancer Connexion-Codex.cmd
+   et suivre la connexion OpenAI dans le navigateur. Les conditions de votre
+   abonnement ou de votre compte s'appliquent. Au besoin relancer Start.cmd.
+4. Choisir un dossier de projet, ouvrir un fil et sélectionner Codex.
+   Pour commencer, essayer sur un dossier de test avec « Décris ce dossier ».
+   Vérifier les demandes d'autorisation avant de les accepter.
+5. Pour arrêter, attendre la fin des tâches puis Ctrl+C dans la fenêtre.
+
+Aucun WSL. Node et Codex sont inclus. Git pour Windows est utile pour les
+projets Git. Les fonctions qui appellent des logiciels externes nécessitent
+ces logiciels. Les scripts conçus uniquement pour Unix peuvent échouer.
+Le serveur écoute sur 127.0.0.1:17340. Aucun port à ouvrir sur le réseau.
+Le profil, les conversations et les identifiants sont propres au compte
+Windows dans %LOCALAPPDATA%\NotrecodeWindows\profile. Ne pas partager
+ce dossier. Pour les deux installations, distribuer seulement le zip d'origine.
+
+Mise à jour locale
+Copier les fichiers Update.zip et Update.zip.sig reçus du mainteneur à côté
+de Start.cmd. Ouvrir Installer-MAJ.cmd. La signature est vérifiée avant
+installation. Relancer Start.cmd après avoir arrêté l'ancienne version.
+Pour revenir à la version précédente, ouvrir Retour.cmd. Le retour ne restaure
+pas les données du profil. Faire une sauvegarde avant une mise à jour.
+Update.cmd donne accès à la gestion manuelle avancée. N'y installer que des
+archives de confiance avec une empreinte vérifiée séparément.
+
+Cette distribution communautaire n'est pas signée par un éditeur Windows.
+Ne pas désactiver les protections Windows. En cas de blocage, relever le message
+et le transmettre au mainteneur sans le lien de connexion ni les secrets.

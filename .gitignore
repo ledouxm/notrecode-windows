@@ -1,0 +1,13 @@
+/source/
+/tmp-source/
+/upstream/
+/stage/
+/portable/
+/tmp/
+/.release-key.pem
+/release/
+/checks/.tmp/
+*.log
+node_modules/
+*.zip
+*.zip.sig

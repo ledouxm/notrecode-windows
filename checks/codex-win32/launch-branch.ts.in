@@ -1,0 +1,28 @@
+// Windows: the program is found here, by its .com or .exe on the child's PATH, and spawned by its full path, never
+// through a shell nor from the working directory. A .cmd shim alone (an npm install) cannot start without a shell, so
+// the failure names the native program to point the runtime at.
+if (host.platform === 'win32') {
+  const fs = yield* FileSystem.FileSystem
+  const path = yield* Path.Path
+  const own = windowsPathOf(input.options.env)
+  const searchPath = (input.options.extendEnv === false ? own : (own ?? windowsPathOf(yield* host.env))) ?? ''
+  const cwd = typeof input.options.cwd === 'string' ? input.options.cwd : undefined
+  const absolute = (candidate: string) => (path.isAbsolute(candidate) || cwd === undefined ? candidate : path.resolve(cwd, candidate))
+  const isFile = (candidate: string) =>
+    fs.stat(candidate).pipe(
+      Effect.map(info => info.type === 'File'),
+      Effect.orElseSucceed(() => false),
+    )
+  const { native, shims } = windowsCandidates(input.binary, searchPath)
+  const found = yield* Effect.findFirst(native.map(absolute), isFile)
+  if (Option.isSome(found)) return ChildProcess.make(found.value, [...input.args], input.options)
+  const shim = yield* Effect.findFirst(shims.map(absolute), isFile)
+  const base = input.binary.replace(/^.*[\\/]/, '').replace(/\.[^.]+$/, '')
+  return yield* new LaunchMissing({
+    program: input.binary,
+    message: Option.isSome(shim)
+      ? `only ${shim.value} answers it, a script Windows starts only through a shell: set the runtime's binary to the native ${base}.exe (an absolute path such as C:/Tools/${base}/${base}.exe), or put the folder that holds ${base}.exe on PATH`
+      : 'it is not installed, or no .exe of that name is on this PATH',
+    hint: `Set the runtime's binary to the absolute path of ${base}.exe, or add the folder that holds it to PATH.`,
+  })
+}
