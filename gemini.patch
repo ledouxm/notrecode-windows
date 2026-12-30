@@ -1,0 +1,580 @@
+diff --git a/packages/agent-runtime-contracts/src/protocol.ts b/packages/agent-runtime-contracts/src/protocol.ts
+index 45b2d2bde8..8b2727ce9e 100644
+--- a/packages/agent-runtime-contracts/src/protocol.ts
++++ b/packages/agent-runtime-contracts/src/protocol.ts
+@@ -280,6 +280,14 @@ export interface ExternalProtocolReport {
+   readonly finished?: (json: Schema.Json) => boolean
+ }
+ 
++/** A session protocol's answer to one stdout line. The runner writes replies and closes stdin on done. */
++export interface ExternalStdioFrame {
++  readonly events?: ReadonlyArray<ExternalEvent>
++  readonly reply?: string
++  readonly done?: true
++  readonly permission?: { readonly ask: ExternalPermissionAsk; readonly answer: ExternalPermissionPrompt['answer'] }
++}
++
+ /**
+  * One CLI adapter: how to build its argument list, what to write to its stdin, and how to decode its output lines. The
+  * runtime ships six; a team with its own CLI fills the same shape and registers it, without touching this package.
+@@ -315,6 +323,8 @@ export interface ExternalProtocol {
+    * in neither `args` nor `stdin` and the runtime drives the turn through that protocol's own session runner.
+    */
+   readonly promptOnSession?: true
++  /** A local session over the process pipes. Start with stdin(), then drive this fresh reader until it returns done. */
++  readonly stdioTurn?: (input: { readonly cwd: string; readonly sessionId: string | null; readonly prompt: string }) => (line: string) => ExternalStdioFrame
+   /**
+    * The CLI has an option that appends to its own system prompt and `args` (or the session runner) passes `instructions`
+    * through it. Absent: the documents plugins contribute open the session's first message instead.
+diff --git a/plugins/acp/README.md b/plugins/acp/README.md
+index 820d61162c..ed55c1e570 100644
+--- a/plugins/acp/README.md
++++ b/plugins/acp/README.md
+@@ -7,7 +7,22 @@ and each tool-call permission request an editor shows is a `runs.approve` / `run
+ 
+ ACP is a channel, like MCP: this plugin adds no business operation. Everything it does is an existing one.
+ 
+-## Wiring
++## Gemini CLI over ACP
++
++Install [Gemini CLI](https://geminicli.com/docs/cli/acp-mode/) on the machine serving NOTREcode and sign in there.
++Enable the `acp.gemini` setting (off by default), then choose `gemini` in the thread. The runtime starts `gemini --acp` in the workspace,
++passes an explicit model with `--model`, and uses the CLI's own credentials and settings. Model calls can incur charges.
++
++Each local turn opens a fresh stdio connection. Later turns load the saved session and skip the history Gemini replays.
++Text, thoughts, tool calls and results stream into the thread. The CLI decides which operations require confirmation.
++For each ACP permission request the runtime applies the thread's approval policy and selects only a one-time option.
++If no matching option exists, it cancels that request. Interrupting a turn stops the local process.
++
++This client supports text prompts and agents that exit on stdin EOF. It does not delegate file or terminal operations,
++forward MCP servers, run on remote workers or preserve a live process across a server restart. Another local ACP agent
++can use `acpProtocol` from `@notrecode/acp/client` and supply its own binary, arguments, id and default model.
++
++## Editor wiring
+ 
+ ```json
+ { "agent_servers": { "notrecode": { "type": "custom", "command": "notre", "args": ["acp"] } } }
+diff --git a/plugins/acp/package.json b/plugins/acp/package.json
+index 9552902240..e9fa4dcd1d 100644
+--- a/plugins/acp/package.json
++++ b/plugins/acp/package.json
+@@ -7,11 +7,14 @@
+   "exports": {
+     "./builtin": "./src/builtin.ts",
+     ".": "./src/index.ts",
++    "./client": "./src/client.ts",
+     "./schema": "./src/schema.ts",
+     "./cli/acp": "./src/cli/acp.ts"
+   },
+   "dependencies": {
+     "@notrecode/agent-loop": "workspace:*",
++    "@notrecode/agent-runtime-contracts": "workspace:*",
++    "@notrecode/agent-runtimes": "workspace:*",
+     "@notrecode/cli-plugin": "workspace:*",
+     "@notrecode/kernel": "workspace:*",
+     "@notrecode/runs": "workspace:*",
+diff --git a/plugins/acp/src/builtin.ts b/plugins/acp/src/builtin.ts
+index a3a48c7029..a4df7536be 100644
+--- a/plugins/acp/src/builtin.ts
++++ b/plugins/acp/src/builtin.ts
+@@ -1,3 +1,24 @@
+ import { commandBuiltin } from '@notrecode/cli-plugin'
++import { Schema } from 'effect'
+ 
+-export const acpBuiltin = commandBuiltin('acp', 'Serve editor sessions over the Agent Client Protocol.')
++const editor = commandBuiltin('acp', 'Serve editor sessions and run local agents over the Agent Client Protocol.')
++const config = Schema.Struct({
++  gemini: Schema.optionalKey(Schema.Boolean).annotate({
++    description: 'Offer Gemini CLI as a local agent. It uses the login on this machine and may incur model charges. Off by default.',
++  }),
++})
++
++export const acpBuiltin = {
++  id: editor.id,
++  description: editor.description,
++  enabledByDefault: editor.enabledByDefault,
++  manifest: { ...editor.manifest, capabilities: { permissions: ['process' as const] } },
++  config,
++  load: async (settings: typeof config.Type) => {
++    const plugins = editor.plugins()
++    if (!settings.gemini) return plugins
++    const { localAgentPlugin } = await import('@notrecode/agent-runtimes/external')
++    const { geminiProtocol } = await import('./client.ts')
++    return [...plugins, localAgentPlugin(geminiProtocol, 'Gemini CLI over ACP in the thread workspace.')]
++  },
++}
+diff --git a/plugins/acp/src/client.ts b/plugins/acp/src/client.ts
+new file mode 100644
+index 0000000000..ddc5c4ef56
+--- /dev/null
++++ b/plugins/acp/src/client.ts
+@@ -0,0 +1,143 @@
++import { Option, Schema } from 'effect'
++import type { ExternalEvent } from '@notrecode/agent-runtime-contracts/events'
++import { Envelope } from './json-rpc.ts'
++import { acpMethods, protocolVersion } from './schema.ts'
++import type { ExternalStdioFrame, ExternalProtocol } from '@notrecode/agent-runtime-contracts/protocol'
++
++// Agent Client Protocol v1 over stdio. The client offers neither file nor terminal delegation.
++const optional = Schema.optionalKey
++const decode = Schema.decodeUnknownOption(Schema.fromJsonString(Envelope))
++const initialized = Schema.decodeUnknownOption(
++  Schema.Struct({
++    protocolVersion: Schema.Literal(protocolVersion),
++    agentCapabilities: optional(Schema.Struct({ loadSession: optional(Schema.Boolean) })),
++  }),
++)
++const opened = Schema.decodeUnknownOption(Schema.Struct({ sessionId: Schema.NonEmptyString }))
++const stopped = Schema.decodeUnknownOption(Schema.Struct({ stopReason: Schema.String }))
++const call = {
++  toolCallId: Schema.NonEmptyString,
++  title: optional(Schema.String),
++  rawInput: optional(Schema.Json),
++}
++const permission = Schema.decodeUnknownOption(
++  Schema.Struct({
++    sessionId: Schema.String,
++    toolCall: Schema.Struct(call),
++    options: Schema.Array(Schema.Struct({ optionId: Schema.String, kind: Schema.String })),
++  }),
++)
++const updateOf = Schema.decodeUnknownOption(
++  Schema.Struct({
++    sessionId: Schema.String,
++    update: Schema.Union([
++      Schema.Struct({
++        sessionUpdate: Schema.Literals(['agent_message_chunk', 'agent_thought_chunk']),
++        content: Schema.Struct({ type: Schema.Literal('text'), text: Schema.String }),
++      }),
++      Schema.Struct({
++        sessionUpdate: Schema.Literals(['tool_call', 'tool_call_update']),
++        ...call,
++        status: optional(Schema.String),
++        rawOutput: optional(Schema.Json),
++        content: optional(Schema.Json),
++      }),
++    ]),
++  }),
++)
++const eventsOf = (params: Schema.Json | undefined, session: string): ReadonlyArray<ExternalEvent> => {
++  const decoded = updateOf(params)
++  if (Option.isNone(decoded) || decoded.value.sessionId !== session) return []
++  const { update } = decoded.value
++  if (!('toolCallId' in update)) return [{ _tag: update.sessionUpdate === 'agent_message_chunk' ? 'Text' : 'Reasoning', text: update.content.text }]
++  const events: ExternalEvent[] = []
++  const callId = update.toolCallId
++  if (update.sessionUpdate === 'tool_call') events.push({ _tag: 'ToolCall', callId, tool: update.title ?? 'ACP', input: update.rawInput ?? null })
++  if (update.status === 'completed' || update.status === 'failed')
++    events.push({ _tag: 'ToolResult', callId, output: update.rawOutput ?? update.content ?? null, isError: update.status === 'failed' })
++  return events
++}
++
++const lineOf = (body: Readonly<Record<string, Schema.Json>>) => JSON.stringify({ jsonrpc: '2.0', ...body }) + '\n'
++const initialize = 'initialize'
++const open = 'open'
++const prompt = 'prompt'
++const failed = (message: string): ExternalStdioFrame => ({ done: true, events: [{ _tag: 'Failure', message }] })
++
++/** Each process opens one session. A load can replay the entire thread before its response. */
++const stdioTurn: NonNullable<ExternalProtocol['stdioTurn']> = input => {
++  let pending = initialize
++  let session = input.sessionId
++  return (line: string): ExternalStdioFrame => {
++    const parsed = decode(line)
++    if (Option.isNone(parsed)) return failed('Invalid ACP JSON-RPC message')
++    const { id, method, result, error, params } = parsed.value
++    if (method !== undefined) {
++      if (id == null) return pending === prompt && session !== null && method === acpMethods.sessionUpdate ? { events: eventsOf(params, session) } : {}
++      if (method !== acpMethods.requestPermission) return { reply: lineOf({ id, error: { code: -32601, message: 'Unsupported ACP client method' } }) }
++      const request = permission(params)
++      const cancelled = lineOf({ id, result: { outcome: { outcome: 'cancelled' } } })
++      if (pending !== prompt || Option.isNone(request) || request.value.sessionId !== session) return { reply: cancelled }
++      const { toolCall, options } = request.value
++      return {
++        permission: {
++          ask: { id: String(id), callId: toolCall.toolCallId, tool: toolCall.title ?? 'ACP', input: toolCall.rawInput ?? null },
++          answer: (_, answer) => {
++            const kind = answer.behavior === 'allow' ? 'allow_once' : 'reject_once'
++            const choice = options.find(option => option.kind === kind)
++            return choice === undefined ? cancelled : lineOf({ id, result: { outcome: { outcome: 'selected', optionId: choice.optionId } } })
++          },
++        },
++      }
++    }
++    if (id !== pending) return failed('Unexpected ACP response id')
++    if (error !== undefined) return failed('ACP ' + pending + ': ' + error.message)
++    if (pending === initialize) {
++      const ready = initialized(result)
++      if (Option.isNone(ready)) return failed('Expected ACP protocol version 1')
++      if (session !== null && !ready.value.agentCapabilities?.loadSession) return failed('This ACP agent cannot load the saved session')
++      pending = open
++      const base = { cwd: input.cwd, mcpServers: [] }
++      return {
++        reply: lineOf({
++          id: open,
++          method: session === null ? acpMethods.newSession : acpMethods.loadSession,
++          params: session === null ? base : { ...base, sessionId: session },
++        }),
++      }
++    }
++    if (pending === open) {
++      if (session === null) {
++        const created = opened(result)
++        if (Option.isNone(created)) return failed('ACP session/new returned no session id')
++        session = created.value.sessionId
++      } else if (result === undefined) return failed('Missing ACP session/load response')
++      pending = prompt
++      return {
++        events: [{ _tag: 'Session', sessionId: session }],
++        reply: lineOf({ id: prompt, method: acpMethods.prompt, params: { sessionId: session, prompt: [{ type: 'text', text: input.prompt }] } }),
++      }
++    }
++    const stop = stopped(result)
++    if (Option.isNone(stop)) return failed('Missing ACP stop reason')
++    return stop.value.stopReason === 'end_turn' ? { done: true } : failed('ACP stopped: ' + stop.value.stopReason)
++  }
++}
++
++/** An ACP agent uses its own executable, model flags and login. The session exchange is common to all. */
++export const acpProtocol = (options: Pick<ExternalProtocol, 'id' | 'binary' | 'defaultModel' | 'args'>) =>
++  ({
++    ...options,
++    promptOnSession: true,
++    stdin: () => lineOf({ id: initialize, method: acpMethods.initialize, params: { protocolVersion, clientCapabilities: {} } }),
++    parseLine: () => Option.none(),
++    failureHint: 'Sign in with the CLI in this workspace and check that it supports ACP v1.',
++    stdioTurn,
++  }) satisfies ExternalProtocol
++
++export const geminiProtocol = acpProtocol({
++  id: 'gemini',
++  binary: 'gemini',
++  defaultModel: 'auto',
++  args: input => ['--acp', ...(input.model == null ? [] : ['--model', input.model])],
++})
+diff --git a/plugins/acp/src/json-rpc.ts b/plugins/acp/src/json-rpc.ts
+index 733cd3e24c..5768cfeb92 100644
+--- a/plugins/acp/src/json-rpc.ts
++++ b/plugins/acp/src/json-rpc.ts
+@@ -4,7 +4,7 @@ import { Cause, Deferred, Effect, Queue, Schema, type Sink, Stream } from 'effec
+ type RequestId = string | number
+ 
+ /** One JSON-RPC 2.0 message: a request and a notification both carry `method`, a response carries `result` or `error`. */
+-const Envelope = Schema.Struct({
++export const Envelope = Schema.Struct({
+   jsonrpc: Schema.Literal('2.0'),
+   id: Schema.optionalKey(Schema.NullOr(Schema.Union([Schema.String, Schema.Number]))),
+   method: Schema.optionalKey(Schema.String),
+@@ -12,7 +12,7 @@ const Envelope = Schema.Struct({
+   result: Schema.optionalKey(Schema.Json),
+   error: Schema.optionalKey(Schema.Struct({ code: Schema.Int, message: Schema.String, data: Schema.optionalKey(Schema.Json) })),
+ })
+-type Envelope = typeof Envelope.Type
++export type Envelope = typeof Envelope.Type
+ 
+ const decodeEnvelope = Schema.decodeUnknownEffect(Schema.fromJsonString(Envelope))
+ 
+diff --git a/plugins/acp/test/client.test.ts b/plugins/acp/test/client.test.ts
+new file mode 100644
+index 0000000000..105ce99c09
+--- /dev/null
++++ b/plugins/acp/test/client.test.ts
+@@ -0,0 +1,143 @@
++import { assert, describe, it } from '@effect/vitest'
++import type { ExternalEvent } from '@notrecode/agent-runtime-contracts/events'
++import * as NodeServices from '@effect/platform-node/NodeServices'
++import { Effect, FileSystem, Schema } from 'effect'
++import { ChildProcessSpawner } from 'effect/process'
++import { protocolCases } from '@notrecode/agent-runtime-contracts/testing'
++import { acpProtocol, geminiProtocol } from '../src/client.ts'
++import { acpBuiltin } from '../src/builtin.ts'
++import { runExternalProcess } from '@notrecode/agent-runtimes/process'
++
++const frame = (value: Readonly<Record<string, Schema.Json>>) => JSON.stringify({ jsonrpc: '2.0', ...value })
++const ready = frame({ id: 'initialize', result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } })
++const turn = (sessionId: string | null) => geminiProtocol.stdioTurn({ sessionId, cwd: '/work', prompt: 'hello' })
++const chunk = (sessionId: string) =>
++  frame({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hello' } } } })
++
++// The agent waits for each answer, then exits on EOF. Neither the message nor an approval belongs in argv.
++const stdio = String.raw`
++const send = body => console.log(JSON.stringify({jsonrpc:'2.0',...body}))
++const onLine = receive => {
++  let buffer = ''
++  process.stdin.setEncoding('utf8').on('data', chunk => {
++    const lines = (buffer + chunk).split('\n')
++    buffer = lines.pop()
++    for (const line of lines) receive(line)
++  })
++}
++`
++const agent = `${stdio}
++if(process.argv.slice(1).join(' ') !== '--acp --model gemini-test') throw Error('unexpected CLI arguments')
++
++const update = data => send({method:'session/update',params:{sessionId:'s',update:data}})
++onLine(line=>{
++  const {id,method,params,result} = JSON.parse(line)
++  if(method==='initialize') return send({id,result:{protocolVersion:1}})
++  if(method==='session/new'){
++    if(params.cwd !== process.cwd()) throw Error('wrong workspace')
++    return send({id,result:{sessionId:'s'}})
++  }
++  if(method==='session/prompt'){
++    if(params.sessionId!=='s' || params.prompt[0].type!=='text' || params.prompt[0].text!=='hello') throw Error('wrong prompt')
++    update({sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'checking'}})
++    const toolCall = {toolCallId:'c',title:'Write',rawInput:{path:'a'}}
++    update({sessionUpdate:'tool_call',...toolCall})
++    return send({id:42,method:'session/request_permission',params:{sessionId:'s',toolCall,options:[
++      {kind:'allow_always',optionId:'all'}, {kind:'allow_once',optionId:'once'}, {kind:'reject_once',optionId:'no'}
++    ]}})
++  }
++  if(id!==42 || result.outcome.outcome!=='selected') throw Error('missing permission response')
++  update({sessionUpdate:'tool_call_update',toolCallId:'c',status:'completed',rawOutput:result.outcome.optionId})
++  update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'done'}})
++  send({id:'prompt',result:{stopReason:'end_turn'}})
++})
++`
++
++describe('ACP stdio client', () => {
++  it('uses the same session contract for Gemini and a provider with its own launch arguments', () => {
++    const other = acpProtocol({ id: 'editor-agent', binary: 'editor-agent', args: () => ['serve'], defaultModel: 'auto' })
++    for (const protocol of [geminiProtocol, other]) {
++      for (const check of protocolCases) assert.isTrue(check.verify(protocol).ok, check.name)
++    }
++    assert.deepStrictEqual(other.args({ prompt: 'hello', sessionId: null, fullAccess: false }), ['serve'])
++    assert.strictEqual(other.stdin(), geminiProtocol.stdin())
++  })
++
++  it('loads the thread session without posting its replay or a foreign session', () => {
++    const read = turn('old')
++    assert.deepStrictEqual(JSON.parse(read(ready).reply ?? '{}').params, { sessionId: 'old', cwd: '/work', mcpServers: [] })
++    assert.isUndefined(read(chunk('old')).events)
++    assert.strictEqual(JSON.parse(read(frame({ id: 'open', result: null })).reply ?? '{}').params.sessionId, 'old')
++    assert.deepStrictEqual(read(chunk('other')).events, [])
++    assert.deepStrictEqual(read(chunk('old')).events, [{ _tag: 'Text', text: 'hello' }])
++  })
++  it('reports negotiation errors and unsuccessful stops without silently starting a new session', () => {
++    assert.isTrue(turn('old')(frame({ id: 'initialize', result: { protocolVersion: 1 } })).done)
++    const read = turn(null)
++    read(ready)
++    assert.deepStrictEqual(read(frame({ id: 'open', error: { code: -32000, message: 'Sign in' } })).events, [{ _tag: 'Failure', message: 'ACP open: Sign in' }])
++    const another = turn(null)
++    another(ready)
++    another(frame({ id: 'open', result: { sessionId: 's' } }))
++    assert.deepStrictEqual(another(frame({ id: 'prompt', result: { stopReason: 'cancelled' } })).events, [
++      { _tag: 'Failure', message: 'ACP stopped: cancelled' },
++    ])
++  })
++  it('never promotes a single approval to a permanent grant', () => {
++    const read = turn(null)
++    read(ready)
++    read(frame({ id: 'open', result: { sessionId: 's' } }))
++    const ask = read(
++      frame({
++        id: 'ask',
++        method: 'session/request_permission',
++        params: { sessionId: 's', toolCall: { toolCallId: 'c' }, options: [{ kind: 'allow_always', optionId: 'all' }] },
++      }),
++    ).permission
++    assert.isDefined(ask)
++    if (ask !== undefined) assert.deepStrictEqual(JSON.parse(ask.answer(ask.ask, { behavior: 'allow' })).result, { outcome: { outcome: 'cancelled' } })
++  })
++  it('only registers Gemini when the plugin setting is on', async () => {
++    const load = async (value: Schema.Json) => (await acpBuiltin.load(Schema.decodeUnknownSync(acpBuiltin.config)(value))).map(plugin => plugin.id)
++    assert.deepStrictEqual(await load({}), ['acp'])
++    assert.deepStrictEqual(await load({ gemini: true }), ['acp', 'agent-runtimes-gemini'])
++  })
++  for (const allow of [true, false]) {
++    it.live(
++      'streams events and ' + (allow ? 'allows' : 'refuses') + ' one call',
++      () =>
++        Effect.gen(function* () {
++          const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped()
++          const seen: ExternalEvent[] = []
++          const ran = yield* runExternalProcess(yield* ChildProcessSpawner.ChildProcessSpawner, {
++            binary: 'node',
++            extraArgs: ['-e', agent, '--'],
++            cwd,
++            environment: {},
++            protocol: geminiProtocol,
++            prompt: 'hello',
++            sessionId: null,
++            model: 'gemini-test',
++            exportDir: null,
++            approvalMode: 'ask',
++            askPermission: allow ? request => Effect.succeed(request.callId === 'c' && request.tool === 'Write') : undefined,
++            register: () => {},
++            unregister: () => {},
++            onEvents: events =>
++              Effect.sync(() => {
++                seen.push(...events)
++              }),
++          })
++          assert.strictEqual(ran.exitCode, 0, ran.stderr)
++          assert.deepStrictEqual(seen, [
++            { _tag: 'Session', sessionId: 's' },
++            { _tag: 'Reasoning', text: 'checking' },
++            { _tag: 'ToolCall', callId: 'c', tool: 'Write', input: { path: 'a' } },
++            { _tag: 'ToolResult', callId: 'c', output: allow ? 'once' : 'no', isError: false },
++            { _tag: 'Text', text: 'done' },
++          ])
++        }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
++      20000,
++    )
++  }
++})
+diff --git a/plugins/agent-runtimes/package.json b/plugins/agent-runtimes/package.json
+index 21eef94e09..19a71af061 100644
+--- a/plugins/agent-runtimes/package.json
++++ b/plugins/agent-runtimes/package.json
+@@ -7,6 +7,8 @@
+   "exports": {
+     ".": "./src/index.ts",
+     "./builtin": "./src/builtin.ts",
++    "./external": "./src/external.ts",
++    "./process": "./src/process.ts",
+     "./notification": "./src/notification.ts",
+     "./warm-unposted": "./src/warm-unposted.ts",
+     "./keeper/client": "./src/keeper/client.ts",
+@@ -42,6 +44,9 @@
+   },
+   "notrecode": {
+     "id": "agent-runtimes",
++    "extends": [
++      "./external"
++    ],
+     "mounts": [
+       {
+         "prefix": "/agent-runtimes/shell-hook",
+diff --git a/plugins/agent-runtimes/src/external.ts b/plugins/agent-runtimes/src/external.ts
+new file mode 100644
+index 0000000000..035d7b516b
+--- /dev/null
++++ b/plugins/agent-runtimes/src/external.ts
+@@ -0,0 +1,17 @@
++import type { ExternalProtocol } from '@notrecode/agent-runtime-contracts/protocol'
++import { runtimeHome } from '@notrecode/runtime-contracts/profile'
++import { Effect } from 'effect'
++import { CliLedger } from './cli-ledger.ts'
++import { PlainChatRoot } from './mcp-gateway.ts'
++import { externalAgentPlugin } from './plugin.ts'
++
++/** Let a plugin register its own local CLI with the same process ledger and private chat directories as the built-ins. */
++export const localAgentPlugin = (protocol: ExternalProtocol, description: string) => {
++  const plugin = externalAgentPlugin({ id: protocol.id, protocol: protocol.id, description }, { protocols: [protocol] })
++  return {
++    ...plugin,
++    setup: Effect.flatMap(runtimeHome, home =>
++      plugin.setup.pipe(Effect.provideService(CliLedger, { home }), Effect.provideService(PlainChatRoot, home + '/chats')),
++    ),
++  }
++}
+diff --git a/plugins/agent-runtimes/src/process.ts b/plugins/agent-runtimes/src/process.ts
+index 795951b265..a11a493ba4 100644
+--- a/plugins/agent-runtimes/src/process.ts
++++ b/plugins/agent-runtimes/src/process.ts
+@@ -890,6 +890,7 @@ export const runExternalProcess = <E>(
+   Effect.scoped(
+     Effect.gen(function* () {
+       const images = request.images ?? []
++      const readSession = request.protocol.stdioTurn?.(request)
+       const stdin = request.protocol.stdin(request.prompt, images)
+       // A CLI that asks on its stdin (permission, or a question), on a turn someone can answer: its stdin stays open for the answers.
+       const ask = request.askPermission
+@@ -994,7 +995,7 @@ export const runExternalProcess = <E>(
+        * it. A person decides that one in every mode, full access included (orchestrator, 2026-12-23): what it was asked for
+        * may be long past, so it is shown and never allowed unasked.
+        */
+-      const answerAsk = (prompt: ExternalPermissionPrompt, asked: ExternalPermissionAsk, missed = false) =>
++      const answerAsk = (prompt: Omit<ExternalPermissionPrompt, 'request' | 'turnEnds'>, asked: ExternalPermissionAsk, missed = false) =>
+         Effect.gen(function* () {
+           const person = missed ? request.askMissed : ask
+           const cut = () =>
+@@ -1060,6 +1061,21 @@ export const runExternalProcess = <E>(
+        */
+       const handleLine = (line: string, replay = false, key?: string, backfill = false, position?: string, finished = false) =>
+         Effect.gen(function* () {
++          if (readSession !== undefined) {
++            if (yield* Ref.get(sawResult)) return
++            const frame = readSession(line)
++            if (frame.permission !== undefined) yield* answerAsk(frame.permission, frame.permission.ask)
++            if (frame.events !== undefined && frame.events.length > 0) {
++              yield* Ref.update(seen, count => count + 1)
++              yield* request.onEvents(frame.events)
++            }
++            if (frame.reply !== undefined) yield* Queue.offer(answers, frame.reply)
++            if (frame.done) {
++              yield* Ref.set(sawResult, true)
++              yield* Queue.end(answers)
++            }
++            return
++          }
+           const notice = LogNotice.read(line)
+           if (Option.isSome(notice)) {
+             if (!replay && request.onKeeperNotice !== undefined) yield* request.onKeeperNotice(notice.value, key, position)
+@@ -1168,7 +1184,7 @@ export const runExternalProcess = <E>(
+         }
+         request.register({ kill, pid: handle.pid })
+         yield* Effect.addFinalizer(() => Effect.sync(request.unregister))
+-        if (stdin !== null && prompt !== undefined) {
++        if (stdin !== null && (prompt !== undefined || readSession !== undefined)) {
+           yield* Queue.offer(answers, stdin)
+           yield* Effect.forkScoped(
+             Stream.run(Stream.fromQueue(answers).pipe(Stream.map(line => encoder.encode(line))), handle.stdin).pipe(
+@@ -1178,7 +1194,7 @@ export const runExternalProcess = <E>(
+             ),
+           )
+         }
+-        if (stdin !== null && prompt === undefined) {
++        if (stdin !== null && prompt === undefined && readSession === undefined) {
+           yield* Stream.run(Stream.make(encoder.encode(stdin)), handle.stdin).pipe(
+             Effect.catchIf(PlatformError.isPlatformError, error =>
+               Effect.logWarning('the external agent closed its input before the prompt was written; reading what it produced', {
+@@ -1926,7 +1942,7 @@ export const runExternalProcess = <E>(
+       // A CLI that reports its whole turn on one final line produces no answer when that line never arrives: a run that
+       // exits cleanly after only frames (or after text this protocol cannot read) is a failure with the way out, not a
+       // turn that completed with nothing.
+-      if (resultLine !== undefined && exit.signal === null && exit.exitCode === 0 && !(yield* Ref.get(sawResult)))
++      if ((resultLine !== undefined || readSession !== undefined) && exit.signal === null && exit.exitCode === 0 && !(yield* Ref.get(sawResult)))
+         return yield* new ExternalAgentFailure({
+           message: `${request.binary} exited before it printed the result line of its turn, so this turn has no answer: ${unhandledLines} line(s) were not in the ${request.protocol.id} shape and ${events} were`,
+           hint: 'Retry agent.run: the CLI session keeps what it did. If it keeps happening, run the same prompt in the CLI itself to see why it stops early.',
+diff --git a/plugins/agent-runtimes/src/turn.ts b/plugins/agent-runtimes/src/turn.ts
+index 254b80281a..78e2286da7 100644
+--- a/plugins/agent-runtimes/src/turn.ts
++++ b/plugins/agent-runtimes/src/turn.ts
+@@ -3235,7 +3235,7 @@ export const externalTurnBody = (deps: TurnDeps) => (input: ExternalTurnInput) =
+             if (unheldList !== undefined) return yield* unheldList
+             if (!local && deps.protocol.promptOnSession === true)
+               return yield* new ExternalAgentFailure({
+-                message: `${deps.protocol.id} keeps a server per thread, which a worker cannot run for this turn (account ${leased.account ?? 'none'} lives on ${host})`,
++                message: `${deps.protocol.id} requires a local session, which a worker cannot run for this turn (account ${leased.account ?? 'none'} lives on ${host})`,
+                 hint: 'Run this account on the machine that serves notrecode, or name the codex runtime (codex exec) for an account that lives on a worker.',
+               })
+             // `codex exec` on a worker has no way to ask either: under a mode that asks it would refuse every write and settle
+@@ -3250,7 +3250,7 @@ export const externalTurnBody = (deps: TurnDeps) => (input: ExternalTurnInput) =
+                 message: `an isolated turn runs only on this machine, and account ${leased.account ?? 'none'} lives on ${host}, so it was not started`,
+                 hint: 'Use an account signed in on the machine that serves notrecode (`notre accounts list` shows where each one lives).',
+               })
+-            const run = runsOnAppServer({ local }) ? runCodexAppServerTurn : runExternalProcess
++            const run = runsOnAppServer({ local }) && deps.protocol.stdioTurn === undefined ? runCodexAppServerTurn : runExternalProcess
+             // Nothing starts behind a drive that cannot prove it is the one dispatching: the intent is journaled here,
+             // after every pre-dispatch refusal and before the process exists.
+             const fence = yield* dispatch({ fenced: request.keeper !== undefined, resumes: cut !== null })
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+index 953b4501c5..327d76919c 100644
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -2295,6 +2295,12 @@ importers:
+       '@notrecode/agent-loop':
+         specifier: workspace:*
+         version: link:../agent-loop
++      '@notrecode/agent-runtime-contracts':
++        specifier: workspace:*
++        version: link:../../packages/agent-runtime-contracts
++      '@notrecode/agent-runtimes':
++        specifier: workspace:*
++        version: link:../agent-runtimes
+       '@notrecode/cli-plugin':
+         specifier: workspace:*
+         version: link:../../packages/cli-plugin

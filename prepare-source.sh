@@ -5,6 +5,8 @@ repo=${1:-../maocode}
 if [[ -e source ]]; then echo "Dossier source deja present. Utiliser un dossier de compilation neuf." >&2; exit 1; fi
 mkdir source
 git -C "$repo" archive "$revision" | tar -xf - -C source
+patch --batch --fuzz=0 -p1 -d source <gemini.patch
+node gemini-win.mjs
 node runtime-patch.mjs source
 node checks/codex.mjs source --apply
 # Keep the detection patch. The terminal adapter owns launch-priority and supports additional shells.

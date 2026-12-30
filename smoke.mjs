@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import {setTimeout as wait} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {pathToFileURL} from 'node:url'
-const version=resolve(process.argv[2]||'final/versions/win01')
+const version=resolve(process.argv[2]||'final/versions/win02')
 const {chromium}=await import(pathToFileURL(join(version,'node_modules/playwright-core/index.mjs')))
 const root=fs.mkdtempSync(resolve('Profil é '))
 const env={...process.env,BROWSER:'none',NOTRECODE_TEST_OWNER_PIPE:'1',NCW_PORT:process.argv[3]||'49189'}
@@ -34,7 +34,10 @@ try {
  return result
  }
  assert.equal((await call('threads.list',{})).threads.length,0)
- console.log('fresh profile OK')
+ const available=await call('agents.list',{})
+ const ids=(available.agents??available).map(a=>a.id)
+ assert.ok(ids.includes('gemini')&&ids.includes('codex'),JSON.stringify(ids))
+ console.log('fresh profile, Gemini and Codex OK')
  browser=await chromium.launch({channel:'msedge',headless:true})
  const p=await browser.newPage()
  p.on('pageerror',e=>console.log('error',e.message.slice(0,200)))

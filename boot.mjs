@@ -11,7 +11,9 @@ mkdirSync(home,{recursive:true})
 const paths=env.PATH.split(';').filter(p=>p&&/^(?:[a-z]:\\|\\\\)/i.test(p))
 const vendor=join(root,'codex')
 const extra=[join(vendor,'bin'),join(vendor,'codex-path')]
-if(!existsSync(join(vendor,'bin','codex.exe')))throw Error('Codex absent. Extraire toute la distribution.')
+if(!existsSync(join(vendor,'bin','codex.exe'))) console.warn('Codex absent. Gemini reste disponible.')
+env.GEMINI_CLI_HOME=join(home,'gemini')
+mkdirSync(env.GEMINI_CLI_HOME,{recursive:true})
 env.CODEX_HOME=join(home,'codex')
 mkdirSync(env.CODEX_HOME,{recursive:true})
 const config=join(home,'config.json')
@@ -24,6 +26,13 @@ env.PATH=[root,...extra,...paths].join(';')
 const port=Number(env.NCW_PORT||17340)
 if(!Number.isInteger(port)||port<1024||port>65535)throw Error('NCW_PORT invalide')
 const args=process.argv.slice(2)
+if(args[0]==='--gemini-login'){
+ const {spawnSync}=await import('node:child_process')
+ const cli=join(root,'gemini','bundle','gemini.js')
+ const result=spawnSync(process.execPath,[cli,...(args[1]==='--version'?['--version']:[])],{stdio:'inherit',cwd:env.GEMINI_CLI_HOME,env})
+ if(result.error)throw result.error
+ process.exit(result.status??1)
+}
 if(!args.length) {
  console.log('NOTREcode Windows - Gardez cette fenetre ouverte. Ctrl+C pour arreter.')
  // Avoid treating the distribution as a project.

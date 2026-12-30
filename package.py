@@ -13,5 +13,5 @@ def pack(root,dest):
  Path(str(dest)+'.sha256').write_text(f'{digest}  {dest.name}\n')
 out=Path('release')
 out.mkdir(exist_ok=True)
-if sys.argv[1:] == ['update']:pack(Path('portable/versions/win01'),out/'Update.zip')
+if sys.argv[1:] == ['update']:pack(Path('portable/versions/win02'),out/'Update.zip')
 else:pack(Path('portable'),out/'Notrecode-Windows-x64.zip')

@@ -1,3 +1,12 @@
+# Vérifications de win02
+
+ZIP complet SHA256 5fde48f746f24cd0af7bd163494cf327b9b4141858c2b94b4414e16687a1f7bc.
+
+- 40 tests d’adaptation Windows et 7 tests du client ACP réussis, avec acceptation et refus d’une action ponctuelle.
+- Sur Windows x64, tests du ZIP extrait avec les deux CLI réels et des réponses HTTP locales simulées. Aucune connexion Google ou OpenAI réelle, aucun appel facturé. Le test Gemini ACP a retrouvé la réponse du premier tour dans la requête du second. Runs 15fdb5cd-d677-4b03-bd9d-5023087387e2 et 1d9c6a30-0902-463b-932b-8b1cb10a5309. Run Codex 9cde2edc-9d31-4bad-b942-819313f00b27.
+- Les agents gemini et codex étaient présents dans agents.list. Edge a ouvert l’assistant. Création de fil, changements de configuration et de code à chaud, PowerShell et terminal interactif vérifiés.
+- La mise à jour signée sur win01 a activé build-be8b911001d8caf7. Le lanceur de connexion Gemini a retourné 0.74.1 en mode --version.
+
 # Vérifications de win01
 
 ZIP testé sur Windows x64 10.0.26300.10251, empreinte SHA256 b78f4b09bbd82bf5d99be7edf9e06b8b35c226e6d1872b5984cb294f6ac8a1d9. Le fichier reçu sur Windows a la même empreinte que l'archive Linux. Build Linux avec Node 24.22.0, sous le minimum déclaré 24.22.3, runtime livré 24.22.3.

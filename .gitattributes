@@ -1,1 +1,2 @@
 notices/*.txt -whitespace
+*.patch -whitespace

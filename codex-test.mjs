@@ -32,7 +32,7 @@ wire_api="responses"
 const home=join(env.LOCALAPPDATA,'NotrecodeWindows','profile')
 fs.mkdirSync(home,{recursive:true})
 env.PATH=env.SystemRoot+'\\System32;'+env.SystemRoot+';'+env.SystemRoot+'\\System32\\WindowsPowerShell\\v1.0'
-const child=spawn(resolve(process.argv[2]||'beta','versions','win01','node.exe'),[resolve(process.argv[2]||'beta','versions','win01','boot.mjs'),'-p','Say hello','--agent','codex'],{cwd:root,env,stdio:['ignore','pipe','pipe']})
+const child=spawn(resolve(process.argv[2]||'beta','versions','win02','node.exe'),[resolve(process.argv[2]||'beta','versions','win02','boot.mjs'),'-p','Say hello','--agent','codex'],{cwd:root,env,stdio:['ignore','pipe','pipe']})
 let output=''
 for(const s of [child.stdout,child.stderr])s.on('data',d=>output+=d)
 child.on('exit',c=>{console.log(c,output.slice(-800));process.exit(c===0&&output.includes('NCW_OK')?0:1)})

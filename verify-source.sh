@@ -8,3 +8,4 @@ if [[ ! -d upstream ]]; then
 fi
 node --test adapters/test/*.test.mjs checks/codex.test.mjs
 node adapters/patch.mjs source --check
+(cd source && pnpm exec vitest run plugins/acp/test/client.test.ts --maxWorkers=1)
