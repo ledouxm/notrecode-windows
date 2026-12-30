@@ -4,7 +4,13 @@ Distribution pilote indépendante pour Windows x64, sans WSL. Le serveur Node é
 
 ## Utilisation
 
-Distribuer le même [ZIP de départ](release/Notrecode-Windows-x64.zip) à chaque ami avec son [empreinte](release/Notrecode-Windows-x64.zip.sha256). Le [guide utilisateur](delivery/dist/LISEZ-MOI.txt) est inclus. Chaque personne extrait le ZIP dans un dossier personnel, ouvre Start.cmd et se connecte avec son propre compte via Connexion-Codex.cmd. Le profil de l'application et le dossier Codex vivent sous %LOCALAPPDATA%\NotrecodeWindows\profile. Un profil est partagé par les versions lancées depuis le même compte Windows.
+[Télécharger NOTREcode Windows x64](https://github.com/ledouxm/notrecode-windows/releases/download/win01/Notrecode-Windows-x64.zip) · [Empreinte SHA256](https://github.com/ledouxm/notrecode-windows/releases/download/win01/Notrecode-Windows-x64.zip.sha256) · [Guide utilisateur](delivery/dist/LISEZ-MOI.txt)
+
+1. Extraire tout le ZIP dans un dossier personnel accessible en écriture.
+2. Ouvrir `Start.cmd` et garder la fenêtre ouverte.
+3. Lancer `Connexion-Codex.cmd` pour connecter son propre compte, puis choisir un dossier de projet et Codex dans l’interface.
+
+Le profil de l'application et le dossier Codex vivent sous %LOCALAPPDATA%\NotrecodeWindows\profile. Un profil est partagé par les versions lancées depuis le même compte Windows.
 
 ## Construction isolée
 
